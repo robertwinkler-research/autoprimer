@@ -10,7 +10,7 @@ output is a tab-separated table with the best pairs per gene.
 - gcc with OpenMP (`scan.c` is compiled automatically on first run)
 - Internet access. The first run downloads about 1.2 GB into `data/` (Ensembl annotation and transcript
   sequences, hg38 from UCSC); every run also queries the Ensembl and UCSC web APIs.
-- About 5 GB RAM, because the genome search holds the genome in memory
+- About 1 GB RAM (12 genes took 0.4 GB; more genes need more)
 
 ## Usage
 
