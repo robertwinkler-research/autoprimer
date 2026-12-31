@@ -482,7 +482,7 @@ def is_designed(pair, chrom, strand, exons, start, size):
 
 
 def check_transcripts(pairs, genes, paths, gtf, work):
-    """Worst (fewest-mismatch) product other than the designed one on any transcript, and the verdict."""
+    """Verdict, and the product with the fewest mismatches other than the designed one."""
     hits = scan(fasta_chunks(paths), {p[k] for p in pairs for k in ('forward', 'reverse')}, work, 'transcriptome')
     info = transcript_info(paths, {t for h in hits.values() for t in h})
     # A gene's copy on an alt or fix contig has its own Ensembl ID but the same symbol.
@@ -497,7 +497,7 @@ def check_transcripts(pairs, genes, paths, gtf, work):
     for p in pairs:
         f, r = p['forward'], p['reverse']
         found = [(m1 + m2, info[t][0], size, t, s - 1) for t, s, size, m1, m2 in products(hits, f, r, MAX_TX_PRODUCT)]
-        for q, partner in ((f, r), (r, f)):
+        for q, partner in itertools.product((f, r), repeat=2):  # one primer can act on both ends
             for t, strand, s, mm in good[q]:
                 for m2, e in best_partners(seqs[t], s, len(q), strand, partner):
                     a, b = (s, e + len(partner)) if strand == '+' else (e, s + len(q))
@@ -517,13 +517,15 @@ def check_transcripts(pairs, genes, paths, gtf, work):
             t = x[3]
             same = t in exons and is_designed(p, info[t][1], info[t][4], exons[t], x[4], x[2])
             (locus if same else other).append(x)
+        own = {x[3] for x in locus if x[0] == 0}
         locus = [x for x in locus if x[1] != p['gene']]
-        # On the gene's own transcripts a weak site competes with the perfect one next to it, so the lower limit applies.
-        other = [x for x in other if x[1] != p['gene'] or x[0] < MIN_GEN_MM]
         symbols = {x[1] for x in locus}
         other = [x for x in other if not copy(p, x[3], symbols)]
-        fails = lambda found: bool(found) and min(found)[0] < MIN_TX_MM
-        p['specific'] = 'no' if fails(other) else 'same locus' if fails(locus) else 'yes'
+        # On the gene's own transcripts, and others with the designed product, a weak site competes with the perfect one
+        # next to it, so the lower limit applies.
+        weak = lambda x: x[0] >= MIN_GEN_MM and (x[1] == p['gene'] or x[3] in own)
+        other = [x for x in other if not weak(x)]
+        p['specific'] = 'no' if any(x[0] < MIN_TX_MM for x in other) else 'same locus' if any(x[0] < MIN_TX_MM for x in locus) else 'yes'
         p['tx'] = min(locus if p['specific'] == 'same locus' else other, default=None)
         if p['tx']:
             mm, _, size, t, start = p['tx']
@@ -615,8 +617,10 @@ def version():
 
 
 def write_run(path, a, release, searched):
-    """Versions and settings of a run, for reporting."""
-    rows = [('date', time.strftime('%Y-%m-%d')), ('command', shlex.join(['python'] + sys.argv)), ('autoprimer', version()),
+    """Versions and settings of a run, for reporting. The home folder is written as ~, as it can contain a user name."""
+    home = os.path.expanduser('~').rstrip('/')
+    tilde = lambda v: re.sub(rf"(?<![\w.-]){re.escape(home)}(?![^/\s'\"])", '~', f'{v}') if home else v
+    rows = [('date', time.strftime('%Y-%m-%d')), ('command', tilde(shlex.join(['python'] + sys.argv))), ('autoprimer', version()),
             ('Python', sys.version.split()[0])]
     rows += [(k, importlib.metadata.version(k)) for k in ('primer3-py', 'numpy')]
     rows += [('species', 'Homo sapiens'), ('genome build', 'GRCh38 (hg38)'), ('Ensembl release', release),
@@ -627,9 +631,10 @@ def write_run(path, a, release, searched):
              ('mismatches per primer in the search', f'up to {MAX_MM}, more on transcripts if the other primer has at most 2'),
              ('longest product on transcripts', f'{MAX_TX_PRODUCT} bp'), ('longest product on the genome', f'{MAX_GEN_PRODUCT} bp'),
              ('a pair fails on transcripts of other genes', f'below {MIN_TX_MM} mismatches in both primers together'),
-             ('a pair fails on its own transcripts', f'below {MIN_GEN_MM}'), ('a pair fails on the genome', f'below {MIN_GEN_MM}'),
+             ('a pair fails on its own transcripts and others that contain its product', f'below {MIN_GEN_MM}'),
+             ('a pair fails on the genome', f'below {MIN_GEN_MM}'),
              ('', ''), ('Command-line settings', '')]
-    rows += [('--' + k.replace('_', '-') if k != 'genes' else k, ' '.join(v) if k == 'genes' else v) for k, v in vars(a).items()]
+    rows += [('--' + k.replace('_', '-') if k != 'genes' else k, ' '.join(v) if k == 'genes' else tilde(v)) for k, v in vars(a).items()]
     rows += [('', ''), ('Primer3 settings', 'only salt and DNA concentrations and the Tm method are used with --check' if a.check
                         else "relaxed ones are for genes with 'relaxed' in the column settings; Primer3 defaults for all others")]
     rows += [(k, f'{v}' + (f' (relaxed: {RELAXED[k]})' if RELAXED[k] != v else '')) for k, v in SETTINGS.items()]

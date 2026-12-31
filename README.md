@@ -52,10 +52,12 @@ have 15-31 nt. All pairs are reported, in the order of the file.
    (dbSnp155Common) excluded. Slightly relaxed limits are used only if a gene gets no pair (column `settings`).
 3. Transcriptome check (Ensembl cDNA and ncRNA): a pair fails if it can give a product of up to
    1000 bp on another gene's transcript with fewer than 8 mismatches, counting both primers together.
-   It also fails if it can give a second product on the target's own transcripts with fewer than 5;
+   On the target's own transcripts, and on those of an overlapping gene that contain the designed product, a
+   second product fails the pair only with fewer than 5, because a weak site competes there with the perfect one;
    different sizes from alternative splicing between the two primer sites do not count.
    Transcripts with the target's own symbol on alt and fix contigs (copies of the gene) are ignored.
-   The ungapped search allows up to 4 mismatches per primer, or more if the other primer has at most 2.
+   One primer acting on both ends counts too. The ungapped search allows up to 4 mismatches per primer, or
+   more if the other one has at most 2.
 4. Genome check, for the best 8 pairs per gene (`--shortlist`) plus the pairs that step 5 would put on the first
    `--top` + 2 ranks at this point: a pair fails if it can give a product of up to 5000 bp
    other than the designed one with fewer than 5 mismatches, counted the same way. The search omits alt
@@ -85,9 +87,9 @@ Values of `specific`:
 Other columns: `transcript` is the one that `product_bp`, `exons` and `intron_bp` refer to;
 `gdna_product_bp` is the product size from genomic DNA, introns included;
 `isoform_products_bp` lists all perfect product sizes on the coding isoforms; `offtarget_*` give the
-unwanted product with the fewest mismatches, which can be on the target gene itself (for `same locus`,
-the overlapping gene); `amplicon` marks exon junctions with `|`; `amplicon_location` is its position on hg38,
-introns included.
+unwanted product with the fewest mismatches (for `same locus`, the overlapping gene). Second products with 5 or
+more mismatches on the target's own transcripts, which step 3 allows, are not shown. `amplicon` marks exon
+junctions with `|`; `amplicon_location` is its position on hg38, introns included.
 
 Details of the unwanted products, for information only (they do not affect `specific` or the ranking):
 

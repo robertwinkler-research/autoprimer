@@ -1,6 +1,6 @@
 date: 2026-12-31
 command: python autoprimer.py HPRT1 TBP GAPDH --top 2
-autoprimer: sha256 of autoprimer.py + scan.c d951b1ccc8d5a2c774a7fb10bb5c63ba4bdc69529aa5017cfeda439565c7432c
+autoprimer: sha256 of autoprimer.py + scan.c fbbcb0cd3c784e8581f2c93f3720ee197dc1e98b92069596fee9ea7959c843e0
 Python: 3.13.18
 primer3-py: 2.4.0
 numpy: 2.6.0
@@ -16,7 +16,7 @@ mismatches per primer in the search: up to 4, more on transcripts if the other p
 longest product on transcripts: 1000 bp
 longest product on the genome: 5000 bp
 a pair fails on transcripts of other genes: below 8 mismatches in both primers together
-a pair fails on its own transcripts: below 5
+a pair fails on its own transcripts and others that contain its product: below 5
 a pair fails on the genome: below 5
 
 Command-line settings:
