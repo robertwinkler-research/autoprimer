@@ -3,7 +3,7 @@
 
 Usage: python autoprimer.py GENE [GENE ...] [options]
 """
-import argparse, collections, csv, gzip, json, os, re, shutil, struct, subprocess, sys, time
+import argparse, collections, csv, gzip, json, os, re, shutil, subprocess, sys, time
 import urllib.error, urllib.request
 
 import numpy as np
@@ -178,7 +178,7 @@ def isoform_products(gene, pair):
 
 # ---------------------------------------------------------------- specificity
 def scan(chunks, primers, work, name):
-    """Run scan.c on FASTA chunks. Returns hits[primer][sequence][strand] = [(start, mismatches)]."""
+    """Run scan.c on FASTA chunks. Returns hits[primer, strand][sequence] = [(start, mismatches)]."""
     binary = os.path.join(HERE, 'scan')
     source = os.path.join(HERE, 'scan.c')
     if not os.path.exists(binary) or os.path.getmtime(binary) < os.path.getmtime(source):
@@ -194,11 +194,11 @@ def scan(chunks, primers, work, name):
         p.stdin.close()
         if p.wait():
             sys.exit('scan failed')
-    hits = collections.defaultdict(lambda: collections.defaultdict(lambda: {'+': [], '-': []}))
+    hits = collections.defaultdict(lambda: collections.defaultdict(list))
     with open(out) as f:
         for line in f:
             primer, strand, seq, start, mm = line.split('\t')[:5]
-            hits[primer][seq][strand].append((int(start), int(mm)))
+            hits[primer, strand][sys.intern(seq)].append((int(start), int(mm)))
     return hits
 
 
@@ -207,13 +207,12 @@ def products(hits, f, r, longest):
     out = []
     for a in (f, r):
         for b in (f, r):
-            for seq, h in hits[a].items():
-                if h['+'] and seq in hits[b]:
-                    for s, m1 in h['+']:
-                        for e, m2 in hits[b][seq]['-']:
-                            size = e + len(b) - s
-                            if max(len(a), len(b)) <= size <= longest:
-                                out.append((seq, s, size, m1, m2))
+            for seq, sites in hits[a, '+'].items():
+                for e, m2 in hits[b, '-'].get(seq, ()):
+                    for s, m1 in sites:
+                        size = e + len(b) - s
+                        if max(len(a), len(b)) <= size <= longest:
+                            out.append((seq, s, size, m1, m2))
     return out
 
 
@@ -224,39 +223,38 @@ def fasta_chunks(paths):
                 yield c
 
 
-def twobit_chunks(path):
+def twobit_chunks(path, step=1 << 22):
     """hg38.2bit as FASTA, without alt and fix contigs."""
-    b = np.memmap(path, np.uint8, 'r')
-    u32 = lambda o: struct.unpack('<I', b[o:o + 4].tobytes())[0]
-    if u32(0) != 0x1A412743:
-        sys.exit(f'{path} is not a 2bit file')
     table = np.array([''.join('TCAG'[i >> s & 3] for s in (6, 4, 2, 0)) for i in range(256)], 'S4')
-    o, index = 16, []
-    for _ in range(u32(8)):
-        n = int(b[o])
-        index.append((b[o + 1:o + 1 + n].tobytes().decode(), u32(o + 1 + n)))
-        o += 5 + n
-    for name, o in index:
-        if name.endswith(('_alt', '_fix')):
-            continue
-        size, n = u32(o), u32(o + 4)
-        blocks = np.frombuffer(b[o + 8:o + 8 + 8 * n].tobytes(), '<u4')
-        o += 8 + 8 * n
-        o += 8 + 8 * u32(o)
-        s = table[b[o:o + (size + 3) // 4]].view(np.uint8)[:size].copy()
-        for a, length in zip(blocks[:n].tolist(), blocks[n:].tolist()):
-            s[a:a + length] = ord('N')
-        yield b'>' + name.encode() + b'\n'
-        yield s.tobytes()
-        yield b'\n'
+    with open(path, 'rb') as f:
+        u32 = lambda n: np.frombuffer(f.read(4 * n), '<u4').tolist()
+        magic, _, count, _ = u32(4)
+        if magic != 0x1A412743:
+            sys.exit(f'{path} is not a 2bit file')
+        index = [(f.read(f.read(1)[0]).decode(), u32(1)[0]) for _ in range(count)]
+        for name, o in index:
+            if name.endswith(('_alt', '_fix')):
+                continue
+            f.seek(o)
+            size, n = u32(2)
+            blocks = list(zip(u32(n), u32(n)))
+            f.seek(8 * u32(1)[0] + 4, 1)
+            yield b'>' + name.encode() + b'\n'
+            for start in range(0, size, step):
+                s = table[np.frombuffer(f.read(step // 4), np.uint8)].view(np.uint8)[:size - start]
+                for a, length in blocks:
+                    s[max(a - start, 0):max(a + length - start, 0)] = ord('N')
+                yield s.tobytes()
+            yield b'\n'
 
 
-def transcript_names(paths):
+def transcript_names(paths, wanted):
+    """(gene ID, gene symbol) of the wanted transcripts."""
     names = {}
     for p in paths:
         with gzip.open(p, 'rt') as f:
             for line in f:
-                if line[0] == '>':
+                if line[0] == '>' and line[1:].split()[0] in wanted:
                     sym = re.search(r'gene_symbol:(\S+)', line)
                     gid = re.search(r' gene:([^\s.]+)', line).group(1)
                     names[line[1:].split()[0]] = (gid, sym.group(1) if sym else gid)
@@ -293,12 +291,12 @@ def best_partner(seq, start, length, strand, partner):
 def check_transcripts(pairs, genes, paths, work):
     """Worst (fewest-mismatch) product on a transcript of another gene."""
     hits = scan(fasta_chunks(paths), {p[k] for p in pairs for k in ('forward', 'reverse')}, work, 'transcriptome')
-    names = transcript_names(paths)
+    names = transcript_names(paths, {t for h in hits.values() for t in h})
     # A gene's copy on an alt or fix contig has its own Ensembl ID but the same symbol.
     other = lambda p, t: names[t][0] != genes[p['gene']]['id'] and names[t][1] != p['gene']
     # A relative can fit one primer almost perfectly while the other site exceeds MAX_MM,
     # so for sites with 0-2 mismatches the best partner site is looked up directly.
-    good = {q: [(t, st, s - 1, mm) for t, h in hits[q].items() for st in '+-' for s, mm in h[st] if mm <= 2]
+    good = {q: [(t, st, s - 1, mm) for st in '+-' for t, h in hits[q, st].items() for s, mm in h if mm <= 2]
             for p in pairs for q in (p['forward'], p['reverse'])}
     seqs = read_transcripts(paths, {t for p in pairs for q in (p['forward'], p['reverse']) for t, *_ in good[q] if other(p, t)})
     for p in pairs:
