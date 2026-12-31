@@ -33,7 +33,7 @@ downloaded, six genes took about 3 minutes on 4 cores.
    (dbSnp155Common) excluded. Slightly relaxed limits are used only if a gene gets no pair (column `settings`).
 3. Transcriptome check (Ensembl cDNA and ncRNA): a pair fails if it can give a product of up to
    1000 bp on another gene's transcript with fewer than 8 mismatches, counting both primers together.
-   The search allows up to 4 mismatches per primer, or more if the other primer has at most 2.
+   The ungapped search allows up to 4 mismatches per primer, or more if the other primer has at most 2.
 4. Genome check, for the best 8 pairs per gene: a pair fails if it can give a product of up to 5000 bp
    outside the intended locus with fewer than 5 mismatches, counted the same way.
 5. `specific` is `yes` if both checks pass. Specific pairs rank first, then those matching more protein-coding
@@ -44,12 +44,9 @@ give the off-target product with the fewest mismatches; `amplicon` marks the exo
 
 ## Limits
 
-- Human GRCh38, protein-coding genes only. A gene is left out with a warning if it has no
-  suitable pair, is not protein-coding, or its symbol is unknown or shared by several Ensembl genes.
-- Off-targets are judged by mismatch count, not thermodynamics; sites with indels can be missed.
-  Alt and fix contigs are not searched.
-- Only neighbouring exons of the reference transcript; only common SNPs are avoided.
-- Designs are in silico. Check each pair at the bench: standard curve, melt curve, no-RT control.
+- Human GRCh38, protein-coding genes only. A gene is left out with a warning if it has no suitable pair or no
+  protein-coding reference transcript, or if its symbol is unknown or shared by several Ensembl genes.
+- Only neighbouring exons of the reference transcript. Only common SNPs are masked.
 
 ## Licence
 
