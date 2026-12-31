@@ -98,7 +98,7 @@ def load_genes(symbols, gtf):
                 if s in genes:
                     shared.add(s)
                     continue
-                genes[s] = dict(symbol=s, id=attr('gene_id', text), chrom='chr' + chrom.replace('MT', 'M'), start=start,
+                genes[s] = dict(symbol=s, id=attr('gene_id', text), chrom='chr' + chrom, start=start,
                                 end=end, strand=1 if strand == '+' else -1, transcripts={}, seqs={})
                 continue
             t = f"{attr('transcript_id', text)}.{attr('transcript_version', text)}"
@@ -118,6 +118,9 @@ def load_genes(symbols, gtf):
         g['coding'] = [t['id'] for t in ts if t['coding']]
         if not g['ref'] or not g['ref']['coding']:
             log(f'WARNING: {s}: no protein-coding reference transcript, not in the output')
+            continue
+        if g['chrom'] == 'chrMT':
+            log(f'WARNING: {s}: mitochondrial genes have no introns, not in the output')
             continue
         snp = get_json(f"{UCSC}/getData/track?genome=hg38;track=dbSnp155Common;chrom={g['chrom']};start={g['start'] - 1};end={g['end']}")
         if 'maxItemsLimit' in snp:
