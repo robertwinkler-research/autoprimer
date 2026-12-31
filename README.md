@@ -18,7 +18,8 @@ tab-separated table with the best pairs per gene. It can also check primer pairs
 python autoprimer.py HPRT1 TBP GAPDH
 ```
 
-This writes `primers.tsv`. Main options: `--top` (pairs per gene, default 3), `--min-intron` (default
+This writes the table `primers.tsv` and, next to it, `primers.run.txt` with the versions and settings of the run
+(see below). Main options: `--top` (pairs per gene, default 3), `--min-intron` (default
 1000 bp), `--skip-genome`, `--release`, `--out`; see `--help` for the rest. With the files already
 downloaded, six genes took about 3 minutes on 4 cores.
 
@@ -37,7 +38,9 @@ separated by tabs, commas or semicolons; a header line is optional, and with the
 and `reverse` the columns can be in any order, as in `primers.tsv`. Both primers are written 5' to 3' and must
 have 15-31 nt. All pairs are reported, in the order of the file.
 
-`examples/primers.tsv` is the output of the command above with `--top 2`. Its GAPDH pair is marked
+`--out` cannot be one of the input files.
+
+`examples/` has the output of the first command above with `--top 2`. The GAPDH pair is marked
 `specific = no` because a processed pseudogene (GAPDHP1) matches both primers perfectly.
 
 ## How it works
@@ -53,11 +56,15 @@ have 15-31 nt. All pairs are reported, in the order of the file.
    different sizes from alternative splicing between the two primer sites do not count.
    Transcripts with the target's own symbol on alt and fix contigs (copies of the gene) are ignored.
    The ungapped search allows up to 4 mismatches per primer, or more if the other primer has at most 2.
-4. Genome check, for the best 8 pairs per gene: a pair fails if it can give a product of up to 5000 bp
+4. Genome check, for the best 8 pairs per gene (`--shortlist`) plus the pairs that step 5 would put on the first
+   `--top` + 2 ranks at this point: a pair fails if it can give a product of up to 5000 bp
    other than the designed one with fewer than 5 mismatches, counted the same way. The search omits alt
    and fix contigs.
 5. Pairs are ranked by `specific` in the order below, then by the number of protein-coding isoforms they
-   match perfectly (`coding_isoforms`), then by Primer3 penalty.
+   match perfectly (`coding_isoforms`), then by Primer3 penalty. The best pair gets rank 1. The next ranks go to
+   pairs that differ from those above them: first pairs without an overlapping or identical primer and on another exon
+   junction, then those on the same junction, then those that share a primer. This never puts a pair above one with a
+   better `specific`, and pairs that match fewer than half as many coding isoforms as rank 1 are not moved up.
 
 With `--check`, steps 3 and 4 are applied to all pairs. The intended product is the smallest one that both primers
 match perfectly on the reference transcript or, if there is none, on another protein-coding isoform; it takes
@@ -79,7 +86,21 @@ Other columns: `transcript` is the one that `product_bp`, `exons` and `intron_bp
 `gdna_product_bp` is the product size from genomic DNA, introns included;
 `isoform_products_bp` lists all perfect product sizes on the coding isoforms; `offtarget_*` give the
 unwanted product with the fewest mismatches, which can be on the target gene itself (for `same locus`,
-the overlapping gene); `amplicon` marks exon junctions with `|`.
+the overlapping gene); `amplicon` marks exon junctions with `|`; `amplicon_location` is its position on hg38,
+introns included.
+
+Details of the unwanted products, for information only (they do not affect `specific` or the ranking):
+
+- `offtarget_transcript_type`: Ensembl type of the gene, such as `protein_coding`, `processed_pseudogene` or `lncRNA`.
+- `offtarget_genome_gene`: annotated genes that overlap the product, introns included, with their type, or `intergenic`.
+- `offtarget_transcript_3p_mismatches` and `offtarget_genome_3p_mismatches`: mismatches in the last 5 nt at the 3' end of
+  each primer, with `*` if the 3' base itself does not match. `F 2*, R 0` means two for the forward primer, one of them at
+  its 3' base, and none for the reverse primer. `F 0, F 1` means that the forward primer acts on both ends.
+
+The run file (`primers.run.txt` for `--out primers.tsv`) has details for MIQE 2.0 reporting: date, command,
+versions of autoprimer, Python, primer3-py and numpy, genome build, Ensembl release, SNP track, whether the genome was
+searched, specificity limits, command-line settings and Primer3 settings. The version of autoprimer is the git commit, or
+a hash of `autoprimer.py` and `scan.c` if there is no commit or they have been changed.
 
 With `--check`, `rank`, `settings` and `primer3_penalty` are empty. `exons` is a single number if both primers are in the
 same exon; `intron_bp` is then 0. `3/4-5` means that the forward primer spans the junction of exons 3 and 4.

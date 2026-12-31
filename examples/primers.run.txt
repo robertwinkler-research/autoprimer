@@ -1,0 +1,65 @@
+date: 2026-12-31
+command: python autoprimer.py HPRT1 TBP GAPDH --top 2
+autoprimer: sha256 of autoprimer.py + scan.c d951b1ccc8d5a2c774a7fb10bb5c63ba4bdc69529aa5017cfeda439565c7432c
+Python: 3.13.18
+primer3-py: 2.4.0
+numpy: 2.6.0
+species: Homo sapiens
+genome build: GRCh38 (hg38)
+Ensembl release: 116
+transcripts searched: Ensembl cDNA and ncRNA
+genome searched: UCSC hg38 without alt and fix contigs
+SNPs excluded: dbSnp155Common (UCSC)
+
+Specificity limits:
+mismatches per primer in the search: up to 4, more on transcripts if the other primer has at most 2
+longest product on transcripts: 1000 bp
+longest product on the genome: 5000 bp
+a pair fails on transcripts of other genes: below 8 mismatches in both primers together
+a pair fails on its own transcripts: below 5
+a pair fails on the genome: below 5
+
+Command-line settings:
+genes: HPRT1 TBP GAPDH
+--genes-file: None
+--check: None
+--min-intron: 1000
+--top: 2
+--per-junction: 6
+--shortlist: 8
+--skip-genome: False
+--release: None
+--data: data
+--work: work
+--out: primers.tsv
+
+Primer3 settings: relaxed ones are for genes with 'relaxed' in the column settings; Primer3 defaults for all others
+PRIMER_OPT_SIZE: 20
+PRIMER_MIN_SIZE: 18
+PRIMER_MAX_SIZE: 24
+PRIMER_OPT_TM: 60.0
+PRIMER_MIN_TM: 58.5 (relaxed: 58.0)
+PRIMER_MAX_TM: 61.5 (relaxed: 62.5)
+PRIMER_PAIR_MAX_DIFF_TM: 1.0 (relaxed: 2.0)
+PRIMER_MIN_GC: 40.0 (relaxed: 38.0)
+PRIMER_MAX_GC: 60.0 (relaxed: 65.0)
+PRIMER_OPT_GC_PERCENT: 50.0
+PRIMER_MAX_POLY_X: 3
+PRIMER_MAX_END_GC: 3
+PRIMER_PRODUCT_SIZE_RANGE: [[70, 150]] (relaxed: [[70, 180]])
+PRIMER_PRODUCT_OPT_SIZE: 100
+PRIMER_PAIR_WT_PRODUCT_SIZE_LT: 0.01
+PRIMER_PAIR_WT_PRODUCT_SIZE_GT: 0.01
+PRIMER_SALT_MONOVALENT: 50.0
+PRIMER_SALT_DIVALENT: 3.0
+PRIMER_DNTP_CONC: 0.8
+PRIMER_DNA_CONC: 50.0
+PRIMER_TM_FORMULA: 1
+PRIMER_SALT_CORRECTIONS: 1
+PRIMER_THERMODYNAMIC_OLIGO_ALIGNMENT: 1
+PRIMER_MAX_SELF_ANY_TH: 35.0 (relaxed: 40.0)
+PRIMER_MAX_SELF_END_TH: 25.0
+PRIMER_MAX_HAIRPIN_TH: 35.0 (relaxed: 40.0)
+PRIMER_PAIR_MAX_COMPL_ANY_TH: 35.0 (relaxed: 40.0)
+PRIMER_PAIR_MAX_COMPL_END_TH: 25.0
+PRIMER_MIN_LEFT_THREE_PRIME_DISTANCE: 4

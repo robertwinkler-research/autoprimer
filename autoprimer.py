@@ -4,8 +4,8 @@
 Usage: python autoprimer.py GENE [GENE ...] [options]
        python autoprimer.py --check PAIRS [options]
 """
-import argparse, bisect, collections, csv, gzip, itertools, json, os, re, shutil, subprocess, sys, tempfile, time
-import urllib.error, urllib.request
+import argparse, bisect, collections, csv, gzip, hashlib, importlib.metadata, itertools, json, os, re, shlex, shutil
+import subprocess, sys, tempfile, time, urllib.error, urllib.request
 
 import numpy as np
 import primer3
@@ -14,6 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ENSEMBL = 'https://rest.ensembl.org'
 UCSC = 'https://api.genome.ucsc.edu'
 TWOBIT = 'https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/hg38.2bit'
+SNPS = 'dbSnp155Common'
 
 MAX_MM = 4             # mismatches per primer in the exhaustive search
 MAX_TX_PRODUCT = 1000  # longest off-target product considered on cDNA
@@ -45,7 +46,9 @@ RELAXED = dict(
 
 COLUMNS = ['gene', 'rank', 'specific', 'forward', 'reverse', 'product_bp', 'exons', 'intron_bp', 'gdna_product_bp',
            'tm_f', 'tm_r', 'gc_f', 'gc_r', 'transcript', 'coding_isoforms', 'isoform_products_bp',
-           'offtarget_transcript', 'offtarget_genome', 'settings', 'primer3_penalty', 'amplicon']
+           'offtarget_transcript', 'offtarget_transcript_type', 'offtarget_transcript_3p_mismatches',
+           'offtarget_genome', 'offtarget_genome_gene', 'offtarget_genome_3p_mismatches',
+           'settings', 'primer3_penalty', 'amplicon_location', 'amplicon']
 
 
 def log(*a):
@@ -116,13 +119,16 @@ def skip(gene, reason):
 
 def load_genes(names, gtf):
     """Gene models from the Ensembl GTF for gene symbols, gene IDs or transcript IDs, keyed by upper-case name.
-    Names with the same reference transcript share one entry. Unusable genes are marked as skipped."""
-    wanted, found, genes, made = {n.upper() for n in names}, {}, {}, {}
+    Names with the same reference transcript share one entry. Unusable genes are marked as skipped.
+    Also returns the position of every annotated gene, by chromosome: [(start, end, 'symbol (type)')]."""
+    wanted, found, genes, made, everywhere = {n.upper() for n in names}, {}, {}, {}, collections.defaultdict(list)
     attr = lambda k, t: (re.search(rf'{k} "([^"]+)"', t) or [None, None])[1]
     with gzip.open(gtf, 'rt') as f:
         for i, lines in itertools.groupby((x for x in f if x[0] != '#'), lambda x: x.split('"', 2)[1]):
             lines = list(lines)
             s = attr('gene_name', lines[0]) or i
+            chrom, _, _, start, end = lines[0].split('\t')[:5]  # the line of the gene itself
+            everywhere[chrom].append((int(start), int(end), f"{s} ({attr('gene_biotype', lines[0])})"))
             known = {i, s.upper()} | {attr('transcript_id', x) for x in lines if '\ttranscript\t' in x}
             if not known & wanted:
                 continue
@@ -161,15 +167,15 @@ def load_genes(names, gtf):
             if not ref or not ref['coding']:
                 skip(made[key], f"{ref['id']} is not protein-coding" if chosen else 'no protein-coding reference transcript')
         genes[n.upper()] = made[key]
-    return genes
+    return genes, everywhere
 
 
 def common_snps(gene):
     """Common SNPs in a gene from UCSC."""
-    snp = get_json(f"{UCSC}/getData/track?genome=hg38;track=dbSnp155Common;chrom={gene['chrom']};start={gene['start'] - 1};end={gene['end']}")
+    snp = get_json(f"{UCSC}/getData/track?genome=hg38;track={SNPS};chrom={gene['chrom']};start={gene['start'] - 1};end={gene['end']}")
     if 'maxItemsLimit' in snp:
         sys.exit(f"{gene['symbol']}: SNP download was truncated by UCSC")
-    return [(x['chromStart'], x['chromEnd']) for x in snp['dbSnp155Common']]
+    return [(x['chromStart'], x['chromEnd']) for x in snp[SNPS]]
 
 
 # ---------------------------------------------------------------- design
@@ -220,6 +226,7 @@ def describe(gene, t, pos, offset, start, end, forward, reverse):
                 sites=sites, at=copies(gene['chrom'], *sorted((pos[start], pos[end - 1]))),
                 product_bp=end - start, exons=f if f == r else f'{f}-{r}', intron_bp=genomic - (end - start),
                 gdna_product_bp=genomic if intact else None,
+                amplicon_location=f"{gene['chrom'].replace('chrMT', 'chrM')}:{min(pos[start], pos[end - 1])}-{max(pos[start], pos[end - 1])}",
                 amplicon='|'.join(seq[a:b] for a, b in zip(cuts, cuts[1:])))
 
 
@@ -300,7 +307,8 @@ def check_pair(gene, forward, reverse):
 
 # ---------------------------------------------------------------- specificity
 def scan(chunks, primers, work, name):
-    """Run scan.c on FASTA chunks. Returns hits[primer, strand][sequence] = [(start, mismatches)]."""
+    """Run scan.c on FASTA chunks. Returns hits[primer, strand][sequence] = [(start, mm)],
+    where mm = (mismatches, those in the last 5 nt, those at the 3' base)."""
     binary = os.path.join(HERE, 'scan')
     source = os.path.join(HERE, 'scan.c')
     if not os.path.exists(binary) or os.path.getmtime(binary) < os.path.getmtime(source):
@@ -322,10 +330,13 @@ def scan(chunks, primers, work, name):
         if p.wait():
             sys.exit(f'scan failed while searching {name} (exit status {p.returncode})')
     hits = collections.defaultdict(lambda: collections.defaultdict(list))
+    kinds = {}  # one shared tuple for equal values, as there can be millions of hits
     with open(out) as f:
         for line in f:
-            primer, strand, seq, start, mm = line.split('\t')[:5]
-            hits[primer, strand][sys.intern(seq)].append((int(start), int(mm)))
+            primer, strand, seq, start, mm = line.split('\t', 4)
+            if mm not in kinds:
+                kinds[mm] = tuple(map(int, mm.split()))
+            hits[primer, strand][sys.intern(seq)].append((int(start), kinds[mm]))
     return hits
 
 
@@ -339,8 +350,31 @@ def products(hits, f, r, longest):
                 for s, m1 in sites:
                     i = bisect.bisect(ends, (s + max(len(a), len(b)) - len(b),))
                     j = bisect.bisect(ends, (s + longest - len(b) + 1,))
-                    out += [(seq, s, e + len(b) - s, m1, m2) for e, m2 in ends[i:j]]
+                    out += [(seq, s, e + len(b) - s, m1[0], m2[0]) for e, m2 in ends[i:j]]
     return out
+
+
+def three_prime(pair, hits, seq, start, size, total, text=''):
+    """Mismatches of both primers in the last 5 nt, with * for one at the 3' base, in a product with this total of mismatches.
+    F and R are the forward and reverse primer; one of them can act on both ends. text is the sequence, for sites not in hits."""
+    primers = ('F', pair['forward']), ('R', pair['reverse'])
+    for (x, a), (y, b) in itertools.product(primers, repeat=2):
+        ends = []
+        for q, strand, s in (a, '+', start), (b, '-', start + size - len(b)):
+            mm = next((mm for i, mm in hits[q, strand].get(seq, ()) if i == s), None)
+            site = text[max(s - 1, 0):s - 1 + len(q)]
+            if not mm and len(site) == len(q):
+                d = [i != j for i, j in zip(q, site if strand == '+' else revcomp(site))]
+                mm = sum(d), sum(d[-5:]), d[-1]
+            ends.append(mm)
+        if all(ends) and ends[0][0] + ends[1][0] == total:
+            return ', '.join(sorted(f"{name} {mm[1]}{'*' * mm[2]}" for name, mm in zip((x, y), ends)))
+
+
+def genes_at(everywhere, chrom, start, end):
+    """Annotated genes at a position of hg38."""
+    name = chrom.split('_')[1].replace('v', '.') if '_' in chrom else chrom[3:].replace('M', 'MT')
+    return ', '.join(g for a, b, g in everywhere[name] if a <= end and b >= start) or 'intergenic'
 
 
 def fasta_chunks(paths):
@@ -376,7 +410,7 @@ def twobit_chunks(path, step=1 << 22):
 
 
 def transcript_info(paths, wanted):
-    """(gene symbol or ID, chromosome, start, end, strand) of the wanted transcripts."""
+    """(gene symbol or ID, chromosome, start, end, strand, gene type) of the wanted transcripts."""
     info = {}
     for p in paths:
         with gzip.open(p, 'rt') as f:
@@ -384,7 +418,8 @@ def transcript_info(paths, wanted):
                 if line[0] == '>' and line[1:].split()[0] in wanted:
                     sym = re.search(r'gene_symbol:(\S+)', line) or re.search(r' gene:([^\s.]+)', line)
                     chrom, start, end, strand = line.split()[2].split(':')[2:]
-                    info[line[1:].split()[0]] = (sym[1], 'chr' + chrom, int(start), int(end), int(strand))
+                    info[line[1:].split()[0]] = (sym[1], 'chr' + chrom, int(start), int(end), int(strand),
+                                                re.search(r'gene_biotype:(\S+)', line)[1])
     return info
 
 
@@ -454,7 +489,7 @@ def check_transcripts(pairs, genes, paths, gtf, work):
     copy = lambda p, t, symbols: info[t][0] in symbols and info[t][1] not in p['at']
     # A relative can fit one primer almost perfectly while the other site exceeds MAX_MM,
     # so for sites with 0-2 mismatches the best partner sites are looked up directly.
-    good = {q: [(t, st, s - 1, mm) for st in '+-' for t, h in hits[q, st].items() for s, mm in h if mm <= 2]
+    good = {q: [(t, st, s - 1, mm) for st in '+-' for t, h in hits[q, st].items() for s, (mm, *_) in h if mm <= 2]
             for p in pairs for q in (p['forward'], p['reverse'])}
     seqs = read_transcripts(paths, {t for h in good.values() for t, *_ in h})
     exons = {t: v['exons'] for g in genes.values() for t, v in g['transcripts'].items()}
@@ -470,7 +505,7 @@ def check_transcripts(pairs, genes, paths, gtf, work):
         p['found'] = [x for x in found if not copy(p, x[3], {p['gene']})]
         lo, *_, hi = sorted(p['sites'][0] + p['sites'][1])
         for t in {x[3] for x in p['found']} - set(exons):
-            _, chrom, start, end, _ = info[t]
+            _, chrom, start, end, *_ = info[t]
             if chrom in p['at'] and start <= hi + p['at'][chrom] and end >= lo + p['at'][chrom]:
                 near.add(t)
     if near:
@@ -490,9 +525,13 @@ def check_transcripts(pairs, genes, paths, gtf, work):
         fails = lambda found: bool(found) and min(found)[0] < MIN_TX_MM
         p['specific'] = 'no' if fails(other) else 'same locus' if fails(locus) else 'yes'
         p['tx'] = min(locus if p['specific'] == 'same locus' else other, default=None)
+        if p['tx']:
+            mm, _, size, t, start = p['tx']
+            p['offtarget_transcript_type'] = info[t][5]
+            p['offtarget_transcript_3p_mismatches'] = three_prime(p, hits, t, start + 1, size, mm, seqs.get(t, ''))
 
 
-def check_genome(pairs, path, work):
+def check_genome(pairs, everywhere, path, work):
     """Worst product on genomic DNA other than the designed one."""
     hits = scan(twobit_chunks(path), {p[k] for p in pairs for k in ('forward', 'reverse')}, work, 'genome')
     for p in pairs:
@@ -503,10 +542,34 @@ def check_genome(pairs, path, work):
         p['gen'] = min(found, default=None)
         if found and p['gen'][0] < MIN_GEN_MM:
             p['specific'] = 'no'
+        if found:
+            mm, where, size = p['gen']
+            chrom, start = where.split(':')[0], int(where.split(':')[1])
+            p['offtarget_genome_gene'] = genes_at(everywhere, chrom, start, start + size - 1)
+            p['offtarget_genome_3p_mismatches'] = three_prime(p, hits, chrom, start, size, mm)
 
 
+# ---------------------------------------------------------------- ranking and output
 def sort_key(p):
     return (VERDICTS.index(p['specific']), -len(p['iso']), p['primer3_penalty'])
+
+
+def varied(pairs, n):
+    """The best n pairs of a gene. After the first, pairs with new primer sites and then a new exon junction come first,
+    within the same verdict and among those that match at least half as many coding isoforms as the first."""
+    left, out = sorted(pairs, key=sort_key), []
+    for p in left:
+        p['shared'] = 0, 0  # primers that overlap one in a better pair, better pairs on the same junction
+        p['few'] = 2 * len(p['iso']) < len(left[0]['iso'])
+    while left and len(out) < n:
+        best = min(left, key=lambda p: (VERDICTS.index(p['specific']), p['few'], (0, 0) if p['few'] else p['shared']))
+        left.remove(best)
+        out.append(best)
+        taken = {best['forward'], best['reverse'], *best['sites'][0], *best['sites'][1]}  # repeated exons share sequences
+        for p in left:
+            p['shared'] = (p['shared'][0] + sum(not taken.isdisjoint([q, *s]) for q, s in zip((p['forward'], p['reverse']), p['sites'])),
+                           p['shared'][1] + (p['exons'] == best['exons']))
+    return out
 
 
 def best_pairs(table, pairs, top):
@@ -516,7 +579,7 @@ def best_pairs(table, pairs, top):
         if 'skipped' in g:
             rows.append(dict(gene=g['symbol'], specific='skipped: ' + g['skipped'], transcript=(g.get('ref') or {}).get('id')))
         else:
-            rows += [dict(p, rank=n) for n, p in enumerate([q for q in pairs if q['id'] == g['ref']['id']][:top], 1)]
+            rows += [dict(p, rank=n) for n, p in enumerate(varied([q for q in pairs if q['id'] == g['ref']['id']], top), 1)]
     return rows
 
 
@@ -533,6 +596,45 @@ def write_table(path, genes, rows, skip_genome):
                          offtarget_transcript=show(p['tx']),
                          offtarget_genome='not checked' if skip_genome else show(p['gen']))
             w.writerow(p)
+    log('wrote', path)
+
+
+def version():
+    """Git commit of the scripts, or a hash of them if there is none or they have changed since."""
+    files = [os.path.join(HERE, x) for x in ('autoprimer.py', 'scan.c')]
+    git = lambda *x: subprocess.run(['git', '-C', HERE, *x, '--', *files], stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True).stdout.strip()
+    try:
+        commit, changed = git('log', '-1', '--format=%H'), git('status', '--porcelain')
+    except OSError:  # no git
+        commit = changed = ''
+    if commit and not changed:
+        return f'git commit {commit}'
+    digest = hashlib.sha256(b''.join(open(x, 'rb').read() for x in files)).hexdigest()
+    return f"sha256 of autoprimer.py + scan.c {digest}{f', changed since git commit {commit}' if commit else ''}"
+
+
+def write_run(path, a, release, searched):
+    """Versions and settings of a run, for reporting."""
+    rows = [('date', time.strftime('%Y-%m-%d')), ('command', shlex.join(['python'] + sys.argv)), ('autoprimer', version()),
+            ('Python', sys.version.split()[0])]
+    rows += [(k, importlib.metadata.version(k)) for k in ('primer3-py', 'numpy')]
+    rows += [('species', 'Homo sapiens'), ('genome build', 'GRCh38 (hg38)'), ('Ensembl release', release),
+             ('transcripts searched', 'Ensembl cDNA and ncRNA'),
+             ('genome searched', 'UCSC hg38 without alt and fix contigs' if searched else 'no'),
+             ('SNPs excluded', 'not used with --check' if a.check else f'{SNPS} (UCSC)'),
+             ('', ''), ('Specificity limits', ''),
+             ('mismatches per primer in the search', f'up to {MAX_MM}, more on transcripts if the other primer has at most 2'),
+             ('longest product on transcripts', f'{MAX_TX_PRODUCT} bp'), ('longest product on the genome', f'{MAX_GEN_PRODUCT} bp'),
+             ('a pair fails on transcripts of other genes', f'below {MIN_TX_MM} mismatches in both primers together'),
+             ('a pair fails on its own transcripts', f'below {MIN_GEN_MM}'), ('a pair fails on the genome', f'below {MIN_GEN_MM}'),
+             ('', ''), ('Command-line settings', '')]
+    rows += [('--' + k.replace('_', '-') if k != 'genes' else k, ' '.join(v) if k == 'genes' else v) for k, v in vars(a).items()]
+    rows += [('', ''), ('Primer3 settings', 'only salt and DNA concentrations and the Tm method are used with --check' if a.check
+                        else "relaxed ones are for genes with 'relaxed' in the column settings; Primer3 defaults for all others")]
+    rows += [(k, f'{v}' + (f' (relaxed: {RELAXED[k]})' if RELAXED[k] != v else '')) for k, v in SETTINGS.items()]
+    with open(path, 'w', encoding='utf-8') as f:
+        f.writelines(f'{k}: {v}'.rstrip() + '\n' if k else '\n' for k, v in rows)
     log('wrote', path)
 
 
@@ -555,6 +657,10 @@ def main():
     names = a.genes + [x.strip() for x in read_lines(a.genes_file)] if a.genes_file else a.genes
     if a.check and names:
         ap.error('--check takes the genes from its file, not from the command line or --genes-file')
+    run_file = os.path.splitext(a.out)[0] + '.run.txt'
+    for x, y in itertools.product((a.check, a.genes_file), (a.out, run_file)):
+        if x and os.path.exists(x) and os.path.exists(y) and os.path.samefile(x, y):
+            ap.error(f'{x} is an input file and would be overwritten, choose another --out')
     given = read_pairs(a.check) if a.check else []
     names = names or [g for g, *_ in given]
     if not names:
@@ -572,7 +678,7 @@ def main():
             for d, n in (('cdna', 'cdna.all'), ('ncrna', 'ncrna'))]
 
     log('reading gene models')
-    table, pairs = load_genes(names, gtf), []
+    (table, everywhere), pairs = load_genes(names, gtf), []
     genes = {g['ref']['id']: g for g in table.values() if 'skipped' not in g}
     if genes:
         owner = {t: g for g in genes.values() for t in g['coding']}
@@ -599,6 +705,7 @@ def main():
     pairs += [p for p in checked if 'sites' in p]
     if not pairs:
         write_table(a.out, genes, checked or best_pairs(table, pairs, a.top), a.skip_genome)
+        write_run(run_file, a, release, False)
         sys.exit('no pairs to check' if genes else 'no usable genes')
     for p in pairs:
         p['iso'] = isoform_products(genes[p['id']], p)
@@ -606,10 +713,16 @@ def main():
     check_transcripts(pairs, genes, cdna, gtf, work.name)
     if not a.check:
         pairs.sort(key=sort_key)
-        pairs = [p for i in genes for p in [q for q in pairs if q['id'] == i][:a.shortlist]]
+        short = []
+        for i in genes:
+            own = [p for p in pairs if p['id'] == i]
+            # The varied pairs, with two spares, come in addition: rank 1 must not depend on them.
+            short += own[:a.shortlist] + [p for p in varied(own, a.top + 2) if p not in own[:a.shortlist]]
+        pairs = short
     if not a.skip_genome:
-        check_genome(pairs, download(TWOBIT, os.path.join(a.data, 'hg38.2bit')), work.name)
-    write_table(a.out, genes, checked or best_pairs(table, sorted(pairs, key=sort_key), a.top), a.skip_genome)
+        check_genome(pairs, everywhere, download(TWOBIT, os.path.join(a.data, 'hg38.2bit')), work.name)
+    write_table(a.out, genes, checked or best_pairs(table, pairs, a.top), a.skip_genome)
+    write_run(run_file, a, release, not a.skip_genome)
 
 
 if __name__ == '__main__':
