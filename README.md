@@ -31,7 +31,7 @@ downloaded, six genes took about 3 minutes on 4 cores.
 2. For each pair of neighbouring exons with an intron of at least `--min-intron` between them, Primer3
    places one primer in each exon: 18-24 nt, Tm 58.5-61.5 °C, GC 40-60 %, product 70-150 bp, common SNPs
    (dbSnp155Common) excluded. Slightly relaxed limits are used only if a gene gets no pair (column `settings`).
-3. Transcriptome check (all Ensembl cDNA and ncRNA): a pair fails if it can give a product of up to
+3. Transcriptome check (Ensembl cDNA and ncRNA): a pair fails if it can give a product of up to
    1000 bp on another gene's transcript with fewer than 8 mismatches, counting both primers together.
    The search allows up to 4 mismatches per primer, or more if the other primer has at most 2.
 4. Genome check, for the best 8 pairs per gene: a pair fails if it can give a product of up to 5000 bp
@@ -44,7 +44,8 @@ give the off-target product with the fewest mismatches; `amplicon` marks the exo
 
 ## Limits
 
-- Human GRCh38, protein-coding genes only. Genes without a suitable pair give a warning and are left out.
+- Human GRCh38, protein-coding genes only. A gene is left out with a warning if it has no
+  suitable pair, is not protein-coding, or its symbol is unknown or shared by several Ensembl genes.
 - Off-targets are judged by mismatch count, not thermodynamics; sites with indels can be missed.
   Alt and fix contigs are not searched.
 - Only neighbouring exons of the reference transcript; only common SNPs are avoided.

@@ -19,6 +19,9 @@ MAX_TX_PRODUCT = 1000  # longest off-target product considered on cDNA
 MAX_GEN_PRODUCT = 5000 # longest off-target product considered on genomic DNA
 MIN_TX_MM = 8          # total mismatches (both primers) needed on other transcripts
 MIN_GEN_MM = 5         # the same for genomic DNA
+# Primary assembly in a FASTA header: chromosomes and unplaced scaffolds (GL000009.2), not alt and fix
+# contigs (HSCHR17_1_CTG5, HG2290_PATCH, in older releases CHR_HSCHR17_1_CTG5).
+PRIMARY = re.compile(r':GRCh38:(\d+|X|Y|MT|[A-Z]{2}\d+\.\d+):')
 
 SETTINGS = dict(
     PRIMER_OPT_SIZE=20, PRIMER_MIN_SIZE=18, PRIMER_MAX_SIZE=24,
@@ -82,8 +85,8 @@ def download(url, path):
 
 
 def load_genes(symbols, gtf):
-    """Gene models from the Ensembl GTF, plus common SNPs from UCSC."""
-    genes = {}
+    """Gene models from the Ensembl GTF, plus common SNPs from UCSC. Unusable symbols are left out with a warning."""
+    genes, shared, usable = {}, set(), {}
     attr = lambda k, t: (re.search(rf'{k} "([^"]+)"', t) or [None, None])[1]
     names = re.compile('gene_name "(' + '|'.join(map(re.escape, symbols)) + ')"')
     with gzip.open(gtf, 'rt') as f:
@@ -96,7 +99,8 @@ def load_genes(symbols, gtf):
             s, start, end = attr('gene_name', text), int(start), int(end)
             if kind == 'gene':
                 if s in genes:
-                    sys.exit(f'{s}: more than one Ensembl gene has this symbol')
+                    shared.add(s)
+                    continue
                 genes[s] = dict(symbol=s, id=attr('gene_id', text), chrom='chr' + chrom.replace('MT', 'M'), start=start,
                                 end=end, strand=1 if strand == '+' else -1, transcripts={}, seqs={})
                 continue
@@ -107,19 +111,23 @@ def load_genes(symbols, gtf):
             else:
                 genes[s]['transcripts'][t]['exons'].append((start, end))
     for s in symbols:
-        if s not in genes:
-            sys.exit(f'{s}: symbol not found in Ensembl')
+        if s not in genes or s in shared:
+            reason = 'more than one Ensembl gene has this symbol' if s in shared else 'symbol not found in Ensembl'
+            log(f'WARNING: {s}: {reason}, not in the output')
+            continue
         g = genes[s]
         ts = g['transcripts'].values()
         g['ref'] = next((t for t in ts if t['mane']), None) or next((t for t in ts if t['canonical']), None)
         g['coding'] = [t['id'] for t in ts if t['coding']]
         if not g['ref'] or not g['ref']['coding']:
-            sys.exit(f'{s}: no protein-coding reference transcript')
+            log(f'WARNING: {s}: no protein-coding reference transcript, not in the output')
+            continue
         snp = get_json(f"{UCSC}/getData/track?genome=hg38;track=dbSnp155Common;chrom={g['chrom']};start={g['start'] - 1};end={g['end']}")
         if 'maxItemsLimit' in snp:
             sys.exit(f'{s}: SNP download was truncated by UCSC')
         g['snps'] = [(x['chromStart'], x['chromEnd']) for x in snp['dbSnp155Common']]
-    return {s: genes[s] for s in symbols}
+        usable[s] = g
+    return usable
 
 
 # ---------------------------------------------------------------- design
@@ -247,11 +255,12 @@ def twobit_chunks(path):
 
 
 def transcript_names(paths):
+    """Gene ID and symbol of every transcript, without those on alt and fix contigs."""
     names = {}
     for p in paths:
         with gzip.open(p, 'rt') as f:
             for line in f:
-                if line[0] == '>':
+                if line[0] == '>' and PRIMARY.search(line):
                     sym = re.search(r'gene_symbol:(\S+)', line)
                     gid = re.search(r' gene:([^\s.]+)', line).group(1)
                     names[line[1:].split()[0]] = (gid, sym.group(1) if sym else gid)
@@ -289,7 +298,7 @@ def check_transcripts(pairs, genes, paths, work):
     """Worst (fewest-mismatch) product on a transcript of another gene."""
     hits = scan(fasta_chunks(paths), {p[k] for p in pairs for k in ('forward', 'reverse')}, work, 'transcriptome')
     names = transcript_names(paths)
-    other = lambda p, t: names[t][0] != genes[p['gene']]['id']
+    other = lambda p, t: t in names and names[t][0] != genes[p['gene']]['id']
     # A relative can fit one primer almost perfectly while the other site exceeds MAX_MM,
     # so for sites with 0-2 mismatches the best partner site is looked up directly.
     good = {q: [(t, st, s - 1, mm) for t, h in hits[q].items() for st in '+-' for s, mm in h[st] if mm <= 2]
@@ -350,6 +359,8 @@ def main():
 
     log('reading gene models')
     genes, pairs = load_genes(list(dict.fromkeys(a.genes)), gtf), []
+    if not genes:
+        sys.exit('no usable genes')
     owner = {t: g for g in genes.values() for t in g['coding']}
     for t, seq in read_transcripts(cdna[:1], owner).items():
         owner[t]['seqs'][t] = seq
