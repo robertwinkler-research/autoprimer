@@ -109,6 +109,8 @@ static void search(void) {
             }
         }
     }
+    if (ferror(stdout))
+        die("cannot write the output");
     // Keep the last bases and the last sequence, which may go on in the next block.
     memmove(s, s + N - KEEP, KEEP);
     if (ns) {
@@ -167,5 +169,7 @@ int main(int c, char **v) {
                 add(code(*q));
     }
     search();
+    if (fclose(stdout))
+        die("cannot write the output");
     fprintf(stderr, "%zu seqs %zu bases %d primers\n", seqs, bases, n);
 }

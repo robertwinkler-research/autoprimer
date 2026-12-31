@@ -3,7 +3,7 @@
 
 Usage: python autoprimer.py GENE [GENE ...] [options]
 """
-import argparse, collections, csv, gzip, json, os, re, shutil, subprocess, sys, time
+import argparse, collections, csv, gzip, json, os, re, shutil, subprocess, sys, tempfile, time
 import urllib.error, urllib.request
 
 import numpy as np
@@ -19,6 +19,9 @@ MAX_TX_PRODUCT = 1000  # longest off-target product considered on cDNA
 MAX_GEN_PRODUCT = 5000 # longest off-target product considered on genomic DNA
 MIN_TX_MM = 8          # total mismatches (both primers) needed on other transcripts
 MIN_GEN_MM = 5         # the same for genomic DNA
+VERDICTS = ['yes', 'same locus', 'no']
+# Pseudoautosomal regions of GRCh38: start and end on chrX, and what to add for the position on chrY.
+PAR = [(10001, 2781479, 0), (155701383, 156030895, -98813480)]
 
 SETTINGS = dict(
     PRIMER_OPT_SIZE=20, PRIMER_MIN_SIZE=18, PRIMER_MAX_SIZE=24,
@@ -81,56 +84,73 @@ def download(url, path):
     return path
 
 
-def load_genes(symbols, gtf):
-    """Gene models from the Ensembl GTF, plus common SNPs from UCSC. Unusable symbols are left out with a warning."""
-    genes, shared, usable = {}, set(), {}
+def skip(gene, reason):
+    gene['skipped'] = reason
+    log(f"WARNING: {gene['symbol']}: {reason}, skipped")
+
+
+def load_genes(names, gtf):
+    """Gene models from the Ensembl GTF for symbols or gene IDs, plus common SNPs from UCSC. Unusable genes are marked as skipped."""
+    wanted, found, genes = {n.upper() for n in names}, {}, {}
     attr = lambda k, t: (re.search(rf'{k} "([^"]+)"', t) or [None, None])[1]
-    names = re.compile('gene_name "(' + '|'.join(map(re.escape, symbols)) + ')"')
     with gzip.open(gtf, 'rt') as f:
         for line in f:
-            if line[0] == '#' or not names.search(line):
+            if line[0] == '#' or '\tgene\t' not in line and line.split('"', 2)[1] not in found:
                 continue
             chrom, _, kind, start, end, _, strand, _, text = line.rstrip('\n').split('\t')
             if kind not in ('gene', 'transcript', 'exon') or not re.fullmatch(r'\d+|X|Y|MT', chrom):
                 continue
-            s, start, end = attr('gene_name', text), int(start), int(end)
+            i, start, end = attr('gene_id', text), int(start), int(end)
             if kind == 'gene':
-                if s in genes:
-                    shared.add(s)
-                    continue
-                genes[s] = dict(symbol=s, id=attr('gene_id', text), chrom='chr' + chrom, start=start,
-                                end=end, strand=1 if strand == '+' else -1, transcripts={}, seqs={})
+                s = attr('gene_name', text) or i
+                if s.upper() in wanted or i in wanted:
+                    found[i] = dict(symbol=s, id=i, chrom='chr' + chrom, start=start,
+                                    end=end, strand=1 if strand == '+' else -1, transcripts={}, seqs={})
                 continue
             t = f"{attr('transcript_id', text)}.{attr('transcript_version', text)}"
             if kind == 'transcript':
-                genes[s]['transcripts'][t] = dict(id=t, coding=attr('transcript_biotype', text) == 'protein_coding', exons=[],
+                found[i]['transcripts'][t] = dict(id=t, coding=attr('transcript_biotype', text) == 'protein_coding', exons=[],
                                                   mane='tag "MANE_Select"' in text, canonical='tag "Ensembl_canonical"' in text)
             else:
-                genes[s]['transcripts'][t]['exons'].append((start, end))
-    for s in symbols:
-        if s not in genes or s in shared:
-            reason = 'more than one Ensembl gene has this symbol' if s in shared else 'symbol not found in Ensembl'
-            log(f'WARNING: {s}: {reason}, not in the output')
+                found[i]['transcripts'][t]['exons'].append((start, end))
+    for n in names:
+        same = [g for g in found.values() if n.upper() in (g['id'], g['symbol'].upper())]
+        # A pseudoautosomal gene is annotated on both sex chromosomes: use the X copy.
+        same = [g for g in same if g['chrom'] == 'chrX' and 'chrY' in copies('chrX', g['start'], g['end'])] or same
+        if len(same) != 1:
+            genes[n] = dict(symbol=same[0]['symbol'] if same else n)
+            skip(genes[n], f"several Ensembl genes have this symbol, use an ID ({', '.join(g['id'] for g in same)})" if same
+                 else 'not found in Ensembl')
             continue
-        g = genes[s]
+        g = genes[same[0]['id']] = same[0]
         ts = g['transcripts'].values()
         g['ref'] = next((t for t in ts if t['mane']), None) or next((t for t in ts if t['canonical']), None)
         g['coding'] = [t['id'] for t in ts if t['coding']]
         if not g['ref'] or not g['ref']['coding']:
-            log(f'WARNING: {s}: no protein-coding reference transcript, not in the output')
+            skip(g, 'no protein-coding reference transcript')
             continue
         if g['chrom'] == 'chrMT':
-            log(f'WARNING: {s}: mitochondrial genes have no introns, not in the output')
+            skip(g, 'mitochondrial genes have no introns')
             continue
         snp = get_json(f"{UCSC}/getData/track?genome=hg38;track=dbSnp155Common;chrom={g['chrom']};start={g['start'] - 1};end={g['end']}")
         if 'maxItemsLimit' in snp:
-            sys.exit(f'{s}: SNP download was truncated by UCSC')
+            sys.exit(f"{g['symbol']}: SNP download was truncated by UCSC")
         g['snps'] = [(x['chromStart'], x['chromEnd']) for x in snp['dbSnp155Common']]
-        usable[s] = g
-    return usable
+    return genes
 
 
 # ---------------------------------------------------------------- design
+def copies(chrom, start, end):
+    """Chromosomes that carry a region, with the offset of its position: two if it is pseudoautosomal."""
+    at = {chrom: 0}
+    for a, b, d in PAR:
+        if chrom == 'chrX' and a <= start and end <= b:
+            at['chrY'] = d
+        if chrom == 'chrY' and a + d <= start and end <= b + d:
+            at['chrX'] = -d
+    return at
+
+
 def design(gene, settings, label, min_intron, per_junction):
     """Primer3 on every pair of neighbouring exons, one primer in each."""
     fwd, seq = gene['strand'] > 0, gene['seqs'][gene['ref']['id']]
@@ -158,7 +178,9 @@ def design(gene, settings, label, min_intron, per_junction):
             dict(settings, PRIMER_NUM_RETURN=per_junction))
         for k in range(r['PRIMER_PAIR_NUM_RETURNED']):
             s, e = r[f'PRIMER_LEFT_{k}'][0], r[f'PRIMER_RIGHT_{k}'][0]
+            n, m = r[f'PRIMER_LEFT_{k}'][1], r[f'PRIMER_RIGHT_{k}'][1]
             out.append(dict(
+                id=gene['id'], sites=(pos[s:s + n], pos[e - m + 1:e + 1]), at=copies(gene['chrom'], *sorted((pos[s], pos[e]))),
                 gene=gene['symbol'], forward=r[f'PRIMER_LEFT_{k}_SEQUENCE'], reverse=r[f'PRIMER_RIGHT_{k}_SEQUENCE'],
                 product_bp=e - s + 1, exons=f'{i + 1}-{i + 2}', intron_bp=intron, gdna_product_bp=abs(pos[e] - pos[s]) + 1,
                 tm_f=round(r[f'PRIMER_LEFT_{k}_TM'], 1), tm_r=round(r[f'PRIMER_RIGHT_{k}_TM'], 1),
@@ -170,13 +192,12 @@ def design(gene, settings, label, min_intron, per_junction):
 
 
 def isoform_products(gene, pair):
-    """Product sizes on the coding isoforms that both primers match perfectly."""
+    """Sizes of all perfect products on each coding isoform that has any."""
     out = []
     for t in gene['coding']:
-        s, e = gene['seqs'][t].find(pair['forward']), gene['seqs'][t].find(revcomp(pair['reverse']))
-        if 0 <= s < e:
-            out.append(e + len(pair['reverse']) - s)
-    return out
+        starts, ends = ([m.start() for m in re.finditer(f'(?={q})', gene['seqs'][t])] for q in (pair['forward'], revcomp(pair['reverse'])))
+        out.append([e + len(pair['reverse']) - s for s in starts for e in ends if s < e])
+    return [x for x in out if x]
 
 
 # ---------------------------------------------------------------- specificity
@@ -185,18 +206,23 @@ def scan(chunks, primers, work, name):
     binary = os.path.join(HERE, 'scan')
     source = os.path.join(HERE, 'scan.c')
     if not os.path.exists(binary) or os.path.getmtime(binary) < os.path.getmtime(source):
-        subprocess.run([os.environ.get('CC', 'gcc'), '-O3', '-march=native', '-fopenmp', source, '-o', binary], check=True)
+        new = f'{binary}.{os.getpid()}'  # another run may be using or compiling the old one
+        subprocess.run([os.environ.get('CC', 'gcc'), '-O3', '-march=native', '-fopenmp', source, '-o', new], check=True)
+        os.replace(new, binary)
     plist, out = os.path.join(work, f'{name}_primers.txt'), os.path.join(work, f'{name}_hits.tsv')
     with open(plist, 'w') as f:
         f.write('\n'.join(sorted(primers)) + '\n')
     log(f'searching {name}: {len(primers)} primers')
     with open(out, 'wb') as f:
         p = subprocess.Popen([binary, str(MAX_MM), plist], stdin=subprocess.PIPE, stdout=f)
-        for c in chunks:
-            p.stdin.write(c)
-        p.stdin.close()
+        try:
+            for c in chunks:
+                p.stdin.write(c)
+            p.stdin.close()
+        except BrokenPipeError:
+            pass  # scan has stopped, see its exit status
         if p.wait():
-            sys.exit('scan failed')
+            sys.exit(f'scan failed while searching {name} (exit status {p.returncode})')
     hits = collections.defaultdict(lambda: collections.defaultdict(list))
     with open(out) as f:
         for line in f:
@@ -251,17 +277,28 @@ def twobit_chunks(path, step=1 << 22):
             yield b'\n'
 
 
-def transcript_names(paths, wanted):
-    """(gene ID, gene symbol) of the wanted transcripts."""
-    names = {}
+def transcript_info(paths, wanted):
+    """(gene symbol or ID, chromosome, start, end, strand) of the wanted transcripts."""
+    info = {}
     for p in paths:
         with gzip.open(p, 'rt') as f:
             for line in f:
                 if line[0] == '>' and line[1:].split()[0] in wanted:
-                    sym = re.search(r'gene_symbol:(\S+)', line)
-                    gid = re.search(r' gene:([^\s.]+)', line).group(1)
-                    names[line[1:].split()[0]] = (gid, sym.group(1) if sym else gid)
-    return names
+                    sym = re.search(r'gene_symbol:(\S+)', line) or re.search(r' gene:([^\s.]+)', line)
+                    chrom, start, end, strand = line.split()[2].split(':')[2:]
+                    info[line[1:].split()[0]] = (sym[1], 'chr' + chrom, int(start), int(end), int(strand))
+    return info
+
+
+def read_exons(gtf, wanted):
+    """Exons of the wanted transcripts, keyed by versioned ID."""
+    exons = collections.defaultdict(list)
+    pattern = re.compile('transcript_id "([^"]+)"; transcript_version "([^"]+)"')
+    with gzip.open(gtf, 'rt') as f:
+        for line in f:
+            if '\texon\t' in line and (t := '.'.join(pattern.search(line).groups())) in wanted:
+                exons[t].append(tuple(map(int, line.split('\t')[3:5])))
+    return exons
 
 
 def read_transcripts(paths, wanted):
@@ -279,61 +316,120 @@ def read_transcripts(paths, wanted):
     return {k: ''.join(v) for k, v in seqs.items()}
 
 
-def best_partner(seq, start, length, strand, partner):
-    """Fewest mismatches of the partner primer facing a site of the given length, within MAX_TX_PRODUCT. Returns (mm, start)."""
+def best_partners(seq, start, length, strand, partner):
+    """Best sites of the partner primer facing a site of the given length, within MAX_TX_PRODUCT: [(mm, start)].
+    Three, because the designed site can take up to two of them."""
     n = len(partner)
-    lo, hi = (start, start + MAX_TX_PRODUCT) if strand == '+' else (max(0, start + length - MAX_TX_PRODUCT), start + length)
+    lo, hi = (start + length, start + MAX_TX_PRODUCT) if strand == '+' else (max(0, start + length - MAX_TX_PRODUCT), start)
     s = np.frombuffer(seq[lo:hi].encode(), np.uint8)
     if len(s) < n:
-        return 99, 0
+        return []
     q = np.frombuffer((revcomp(partner) if strand == '+' else partner).encode(), np.uint8)
     mm = (np.lib.stride_tricks.sliding_window_view(s, n) != q).sum(1)
-    return int(mm.min()), lo + int(mm.argmin())
+    return [(int(mm[i]), lo + int(i)) for i in np.argsort(mm, kind='stable')[:3]]
 
 
-def check_transcripts(pairs, genes, paths, work):
-    """Worst (fewest-mismatch) product on a transcript of another gene."""
+def is_designed(pair, chrom, strand, exons, start, size):
+    """Whether a product on a transcript comes from the genomic sites the primers were designed on.
+    One shared base per primer is enough, as another isoform can splice within the site."""
+    if chrom not in pair['at']:
+        return False
+    for i, site in zip((start, start + size - len(pair['reverse'])), pair['sites']):
+        found = []
+        for a, b in sorted(exons, reverse=strand < 0):
+            r = range(a, b + 1)[::strand]
+            found += r[max(i, 0):max(i + len(site), 0)]
+            i -= len(r)
+        if not any(x == y + pair['at'][chrom] for x, y in zip(found, site)):
+            return False
+    return True
+
+
+def check_transcripts(pairs, genes, paths, gtf, work):
+    """Worst (fewest-mismatch) product other than the designed one on any transcript, and the verdict."""
     hits = scan(fasta_chunks(paths), {p[k] for p in pairs for k in ('forward', 'reverse')}, work, 'transcriptome')
-    names = transcript_names(paths, {t for h in hits.values() for t in h})
+    info = transcript_info(paths, {t for h in hits.values() for t in h})
     # A gene's copy on an alt or fix contig has its own Ensembl ID but the same symbol.
-    other = lambda p, t: names[t][0] != genes[p['gene']]['id'] and names[t][1] != p['gene']
+    copy = lambda p, t, symbols: info[t][0] in symbols and info[t][1] not in p['at']
     # A relative can fit one primer almost perfectly while the other site exceeds MAX_MM,
-    # so for sites with 0-2 mismatches the best partner site is looked up directly.
+    # so for sites with 0-2 mismatches the best partner sites are looked up directly.
     good = {q: [(t, st, s - 1, mm) for st in '+-' for t, h in hits[q, st].items() for s, mm in h if mm <= 2]
             for p in pairs for q in (p['forward'], p['reverse'])}
-    seqs = read_transcripts(paths, {t for p in pairs for q in (p['forward'], p['reverse']) for t, *_ in good[q] if other(p, t)})
+    seqs = read_transcripts(paths, {t for h in good.values() for t, *_ in h})
+    exons = {t: v['exons'] for g in genes.values() for t, v in g['transcripts'].items()}
+    near = set()
     for p in pairs:
         f, r = p['forward'], p['reverse']
-        found = [(m1 + m2, names[t][1], size) for t, _, size, m1, m2 in products(hits, f, r, MAX_TX_PRODUCT) if other(p, t)]
+        found = [(m1 + m2, info[t][0], size, t, s - 1) for t, s, size, m1, m2 in products(hits, f, r, MAX_TX_PRODUCT)]
         for q, partner in ((f, r), (r, f)):
             for t, strand, s, mm in good[q]:
-                if other(p, t):
-                    m2, e = best_partner(seqs[t], s, len(q), strand, partner)
-                    size = e + len(partner) - s if strand == '+' else s + len(q) - e
-                    if size >= len(f) + len(r):
-                        found.append((mm + m2, names[t][1], size))
-        p['tx'] = min(found, default=None)
+                for m2, e in best_partners(seqs[t], s, len(q), strand, partner):
+                    a, b = (s, e + len(partner)) if strand == '+' else (e, s + len(q))
+                    found.append((mm + m2, info[t][0], b - a, t, a))
+        p['found'] = [x for x in found if not copy(p, x[3], {p['gene']})]
+        lo, *_, hi = sorted(p['sites'][0] + p['sites'][1])
+        for t in {x[3] for x in p['found']} - set(exons):
+            _, chrom, start, end, strand = info[t]
+            if strand == genes[p['id']]['strand'] and chrom in p['at'] and start <= hi + p['at'][chrom] and end >= lo + p['at'][chrom]:
+                near.add(t)
+    if near:
+        log('reading overlapping gene models')
+        exons.update(read_exons(gtf, near))
+    for p in pairs:
+        other, locus = [], []
+        for x in p.pop('found'):
+            t = x[3]
+            same = t in exons and is_designed(p, info[t][1], info[t][4], exons[t], x[4], x[2])
+            (locus if same else other).append(x)
+        locus = [x for x in locus if x[1] != p['gene']]
+        # On the gene's own transcripts a weak site competes with the perfect one next to it, so the lower limit applies.
+        other = [x for x in other if x[1] != p['gene'] or x[0] < MIN_GEN_MM]
+        symbols = {x[1] for x in locus}
+        other = [x for x in other if not copy(p, x[3], symbols)]
+        fails = lambda found: bool(found) and min(found)[0] < MIN_TX_MM
+        p['specific'] = 'no' if fails(other) else 'same locus' if fails(locus) else 'yes'
+        p['tx'] = min(locus if p['specific'] == 'same locus' else other, default=None)
 
 
-def check_genome(pairs, genes, path, work):
-    """Worst product on genomic DNA outside the intended locus."""
+def check_genome(pairs, path, work):
+    """Worst product on genomic DNA other than the designed one."""
     hits = scan(twobit_chunks(path), {p[k] for p in pairs for k in ('forward', 'reverse')}, work, 'genome')
     for p in pairs:
-        g, found = genes[p['gene']], []
+        found, start = [], min(p['sites'][0][0], p['sites'][1][-1])
         for c, s, size, m1, m2 in products(hits, p['forward'], p['reverse'], MAX_GEN_PRODUCT):
-            if not (m1 == m2 == 0 and c == g['chrom'] and g['start'] <= s <= g['end']):
+            if not (c in p['at'] and s == start + p['at'][c] and size == p['gdna_product_bp']):
                 found.append((m1 + m2, f'{c}:{s}', size))
         p['gen'] = min(found, default=None)
+        if found and p['gen'][0] < MIN_GEN_MM:
+            p['specific'] = 'no'
 
 
 def sort_key(p):
-    return (not p['ok'], -len(p['iso']), p['primer3_penalty'])
+    return (VERDICTS.index(p['specific']), -len(p['iso']), p['primer3_penalty'])
+
+
+def write_table(path, genes, pairs, top, skip_genome):
+    show = lambda x: f'{x[1]} ({x[0]} mismatches, {x[2]} bp)' if x else 'none found'
+    with open(path, 'w', newline='') as f:
+        w = csv.DictWriter(f, COLUMNS, delimiter='\t', extrasaction='ignore', lineterminator='\n')
+        w.writeheader()
+        for g in genes.values():
+            if 'skipped' in g:
+                w.writerow(dict(gene=g['symbol'], specific='skipped: ' + g['skipped']))
+                continue
+            for n, p in enumerate([q for q in pairs if q['id'] == g['id']][:top], 1):
+                w.writerow(dict(p, rank=n, specific='transcripts only' if skip_genome and p['specific'] == 'yes' else p['specific'],
+                                coding_isoforms=f"{len(p['iso'])}/{len(g['coding'])}",
+                                isoform_products_bp=','.join(map(str, sorted(set(sum(p['iso'], []))))),
+                                offtarget_transcript=show(p['tx']),
+                                offtarget_genome='not checked' if skip_genome else show(p['gen'])))
+    log('wrote', path)
 
 
 # ---------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('genes', nargs='+', help='human gene symbols')
+    ap.add_argument('genes', nargs='+', help='human gene symbols or Ensembl gene IDs')
     ap.add_argument('--min-intron', type=int, default=1000, help='shortest intron between the primers in bp (default 1000)')
     ap.add_argument('--top', type=int, default=3, help='pairs reported per gene (default 3)')
     ap.add_argument('--per-junction', type=int, default=6, help='Primer3 pairs per exon junction (default 6)')
@@ -341,11 +437,12 @@ def main():
     ap.add_argument('--skip-genome', action='store_true', help='skip the genome search')
     ap.add_argument('--release', type=int, help='Ensembl release (default: latest)')
     ap.add_argument('--data', default='data', help='folder for downloaded sequences (default data)')
-    ap.add_argument('--work', default='work', help='folder for intermediate files (default work)')
+    ap.add_argument('--work', default='work', help='folder for intermediate files, which are deleted after the run (default work)')
     ap.add_argument('--out', default='primers.tsv', help='output table (default primers.tsv)')
     a = ap.parse_args()
     os.makedirs(a.data, exist_ok=True)
     os.makedirs(a.work, exist_ok=True)
+    work = tempfile.TemporaryDirectory(dir=a.work)  # one per run, removed at exit
 
     release = a.release or max(get_json(f'{ENSEMBL}/info/data')['releases'])
     log('Ensembl release', release)
@@ -356,49 +453,38 @@ def main():
             for d, n in (('cdna', 'cdna.all'), ('ncrna', 'ncrna'))]
 
     log('reading gene models')
-    genes, pairs = load_genes(list(dict.fromkeys(a.genes)), gtf), []
+    table, pairs = load_genes(a.genes, gtf), []
+    genes = {i: g for i, g in table.items() if 'skipped' not in g}
     if not genes:
+        write_table(a.out, table, pairs, a.top, a.skip_genome)
         sys.exit('no usable genes')
     owner = {t: g for g in genes.values() for t in g['coding']}
     for t, seq in read_transcripts(cdna[:1], owner).items():
         owner[t]['seqs'][t] = seq
-    for s, g in genes.items():
+    for g in genes.values():
         missing = set(g['coding']) - set(g['seqs'])
         if missing:
-            sys.exit(f"{s}: not in the Ensembl cDNA file: {', '.join(sorted(missing))}")
-        new = design(genes[s], SETTINGS, 'standard', a.min_intron, a.per_junction) \
-            or design(genes[s], RELAXED, 'relaxed', a.min_intron, a.per_junction)
-        log(f'{s}: {len(new)} candidate pairs' if new else f'WARNING: {s}: no suitable primer pair, not in the output')
+            sys.exit(f"{g['symbol']}: not in the Ensembl cDNA file: {', '.join(sorted(missing))}")
+        new = design(g, SETTINGS, 'standard', a.min_intron, a.per_junction) \
+            or design(g, RELAXED, 'relaxed', a.min_intron, a.per_junction)
+        if new:
+            log(f"{g['symbol']}: {len(new)} candidate pairs")
+        else:
+            skip(g, 'no suitable primer pair')
         pairs += new
     if not pairs:
+        write_table(a.out, table, pairs, a.top, a.skip_genome)
         sys.exit('no candidate pairs')
     for p in pairs:
-        p['iso'] = isoform_products(genes[p['gene']], p)
+        p['iso'] = isoform_products(genes[p['id']], p)
 
-    check_transcripts(pairs, genes, cdna, a.work)
-    for p in pairs:
-        p['ok'] = p['tx'] is None or p['tx'][0] >= MIN_TX_MM
-        p['gen'] = None
+    check_transcripts(pairs, genes, cdna, gtf, work.name)
     pairs.sort(key=sort_key)
-    pairs = [p for s in genes for p in [q for q in pairs if q['gene'] == s][:a.shortlist]]
+    pairs = [p for i in genes for p in [q for q in pairs if q['id'] == i][:a.shortlist]]
     if not a.skip_genome:
-        check_genome(pairs, genes, download(TWOBIT, os.path.join(a.data, 'hg38.2bit')), a.work)
-        for p in pairs:
-            p['ok'] = p['ok'] and (p['gen'] is None or p['gen'][0] >= MIN_GEN_MM)
+        check_genome(pairs, download(TWOBIT, os.path.join(a.data, 'hg38.2bit')), work.name)
         pairs.sort(key=sort_key)
-
-    show = lambda x: f'{x[1]} ({x[0]} mismatches, {x[2]} bp)' if x else 'none found'
-    with open(a.out, 'w', newline='') as f:
-        w = csv.DictWriter(f, COLUMNS, delimiter='\t', extrasaction='ignore', lineterminator='\n')
-        w.writeheader()
-        for s in genes:
-            for n, p in enumerate([q for q in pairs if q['gene'] == s][:a.top], 1):
-                w.writerow(dict(p, rank=n, specific='yes' if p['ok'] else 'no',
-                                coding_isoforms=f"{len(p['iso'])}/{len(genes[s]['coding'])}",
-                                isoform_products_bp=','.join(map(str, sorted(set(p['iso'])))),
-                                offtarget_transcript=show(p['tx']),
-                                offtarget_genome='not checked' if a.skip_genome else show(p['gen'])))
-    log('wrote', a.out)
+    write_table(a.out, table, pairs, a.top, a.skip_genome)
 
 
 if __name__ == '__main__':
