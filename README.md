@@ -49,3 +49,7 @@ give the closest off-target product found; `amplicon` marks the exon junction wi
 - Ungapped search with a mismatch cutoff, not a thermodynamic prediction; alt and fix contigs are not searched.
 - Only neighbouring exons of the reference transcript; only common SNPs are masked.
 - Designs are in silico. Check each pair at the bench: standard curve, melt curve, no-RT control.
+
+## Licence
+
+MIT, see `LICENSE`.
