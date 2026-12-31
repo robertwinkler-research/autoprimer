@@ -1,0 +1,151 @@
+// Ungapped search for every site matching a primer with at most <max_mismatches>.
+// Usage: scan <max_mismatches> <primers.txt> < sequences.fa
+// Output (TSV): primer, strand, sequence, 1-based start, mismatches,
+//               mismatches in the last 5 nt at the 3' end, mismatch at the 3' base (0/1)
+// Primers must be at most 31 nt. All sequences are held in memory (about 1 byte per base).
+#include <omp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint64_t u;
+#define MAX_PRIMERS 65536
+static void die(const char *msg) {
+    fprintf(stderr, "scan: %s\n", msg);
+    exit(1);
+}
+static void *grow(void *p, size_t bytes) {
+    p = realloc(p, bytes);
+    if (!p)
+        die("out of memory");
+    return p;
+}
+static int code(int c) {
+    switch (c | 32) {
+    case 'a':
+        return 0;
+    case 'c':
+        return 1;
+    case 'g':
+        return 2;
+    case 't':
+        return 3;
+    }
+    return 4;
+}
+int main(int c, char **v) {
+    if (c != 3)
+        die("usage: scan <max_mismatches> <primers.txt> < sequences.fa");
+    int M = atoi(v[1]);
+    static char P[MAX_PRIMERS + 1][40];
+    int n = 0;
+    FILE *f = fopen(v[2], "r");
+    if (!f)
+        die("cannot open the primer file");
+    while (n <= MAX_PRIMERS && fscanf(f, "%39s", P[n]) == 1)
+        n++;
+    fclose(f);
+    if (n > MAX_PRIMERS)
+        die("too many primers");
+    static u pf[MAX_PRIMERS], pr[MAX_PRIMERS];
+    static int L[MAX_PRIMERS];
+    for (int i = 0; i < n; i++) {
+        L[i] = strlen(P[i]);
+        if (L[i] < 5 || L[i] > 31)
+            die("primers must be 5-31 nt");
+        for (int j = 0; j < L[i]; j++) {
+            pf[i] = pf[i] << 2 | code(P[i][j]);
+            pr[i] = pr[i] << 2 | (3 - code(P[i][L[i] - 1 - j]));
+        }
+    }
+    size_t cap = (size_t)3400000000u, N = 0;
+    uint8_t *s = grow(NULL, cap);
+    size_t mn = 1000000, ns = 0;
+    char **nm = grow(NULL, mn * sizeof *nm);
+    size_t *st = grow(NULL, mn * sizeof *st);
+    static char ln[1 << 20];
+    while (fgets(ln, sizeof ln, stdin)) {
+        if (*ln == '>') {
+            s[N++] = 4;
+            ln[strcspn(ln, " \n")] = 0;
+            if (ns == mn) {
+                mn *= 2;
+                nm = grow(nm, mn * sizeof *nm);
+                st = grow(st, mn * sizeof *st);
+            }
+            nm[ns] = strdup(ln + 1);
+            st[ns++] = N;
+        } else
+            for (char *q = ln; *q > ' '; q++) {
+                if (N >= cap - 2) {
+                    cap += cap / 4;
+                    s = grow(s, cap);
+                }
+                s[N++] = code(*q);
+            }
+    }
+    fprintf(stderr, "%zu seqs %zu bases %d primers\n", ns, N, n);
+    const size_t B = 8192;
+    size_t nb = (N + B - 1) / B;
+#pragma omp parallel for schedule(dynamic, 256)
+    for (size_t b = 0; b < nb; b++) {
+        u w[8192];
+        uint8_t run[8192], mm[8192];
+        size_t a = b * B, e = a + B < N ? a + B : N;
+        u x = 0;
+        int r = 0;
+        for (size_t p = a > 32 ? a - 32 : 0; p < a; p++) {
+            if (s[p] > 3) {
+                r = 0;
+                x <<= 2;
+            } else {
+                r++;
+                x = x << 2 | s[p];
+            }
+        }
+        for (size_t p = a; p < e; p++) {
+            if (s[p] > 3) {
+                r = 0;
+                x <<= 2;
+            } else {
+                if (r < 200)
+                    r++;
+                x = x << 2 | s[p];
+            }
+            w[p - a] = x;
+            run[p - a] = r;
+        }
+        int m = e - a;
+        for (int i = 0; i < n; i++) {
+            u mask = ((u)1 << 2 * L[i]) - 1;
+            for (int d = 0; d < 2; d++) {
+                u q = d ? pr[i] : pf[i];
+                for (int k = 0; k < m; k++) {
+                    u y = (w[k] ^ q) & mask;
+                    y = (y | y >> 1) & 0x5555555555555555ull;
+                    mm[k] = __builtin_popcountll(y);
+                }
+                for (int k = 0; k < m; k++)
+                    if (__builtin_expect(mm[k] <= M, 0) && run[k] >= L[i]) {
+                        u y = (w[k] ^ q) & mask;
+                        y = (y | y >> 1) & 0x5555555555555555ull;
+                        int l5 =
+                            d ? __builtin_popcountll(y >> (2 * (L[i] - 5))) : __builtin_popcountll(y & 1023);
+                        int l1 = d ? (y >> (2 * (L[i] - 1))) & 1 : y & 1;
+                        size_t p = a + k - L[i] + 1, lo = 0, hi = ns;
+                        while (hi - lo > 1) {
+                            size_t z = (lo + hi) / 2;
+                            if (st[z] <= p)
+                                lo = z;
+                            else
+                                hi = z;
+                        }
+                        char o[256];
+                        int z = snprintf(o, 256, "%s\t%c\t%s\t%zu\t%d\t%d\t%d\n", P[i], d ? '-' : '+', nm[lo],
+                                         p - st[lo] + 1, mm[k], l5, l1);
+                        fwrite(o, 1, z, stdout);
+                    }
+            }
+        }
+    }
+}
