@@ -10,7 +10,8 @@ tab-separated table with the best pairs per gene. It can also check primer pairs
 - gcc with OpenMP (`scan.c` is compiled automatically on first run)
 - Internet access. The first run downloads about 1.2 GB into `data/` (Ensembl annotation and transcript
   sequences, hg38 from UCSC); every run also queries the Ensembl and UCSC web APIs.
-- About 1 GB RAM (12 genes took 0.4 GB; more genes need more)
+- About 1 GB RAM (12 genes took 0.4 GB; more genes need more). Primers in repeats need more memory: checking an Alu
+  pair took 1.5 GB.
 
 ## Usage
 
@@ -34,9 +35,10 @@ python autoprimer.py --check pairs.csv
 ```
 
 This checks existing pairs instead of designing new ones. The file has the columns gene, forward and reverse,
-separated by tabs, commas or semicolons; a header line is optional, and with the header names `gene`, `forward`
-and `reverse` the columns can be in any order, as in `primers.tsv`. Both primers are written 5' to 3' and must
-have 15-31 nt. All pairs are reported, in the order of the file.
+separated by tabs, semicolons or commas: one kind per file, taken from the first line, and fields that contain it must
+be in double quotes. A header line is optional. With the names `gene`, `forward` and `reverse` the columns can be in
+any order, as in `primers.tsv`; otherwise its first cell must be a word such as `gene`, `symbol`, `name` or `target`.
+Both primers are written 5' to 3' and must have 15-31 nt. All pairs are reported, in the order of the file.
 
 `--out` cannot be one of the input files.
 

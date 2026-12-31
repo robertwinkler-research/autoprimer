@@ -1,6 +1,6 @@
 date: 2026-12-31
 command: python autoprimer.py HPRT1 TBP GAPDH --top 2
-autoprimer: sha256 of autoprimer.py + scan.c fbbcb0cd3c784e8581f2c93f3720ee197dc1e98b92069596fee9ea7959c843e0
+autoprimer: sha256 of autoprimer.py + scan.c 17bde55e89765b3a05dfaf267742913f567f84f602071397924c6d6dbc74d0f7
 Python: 3.13.18
 primer3-py: 2.4.0
 numpy: 2.6.0

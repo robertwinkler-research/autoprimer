@@ -50,6 +50,9 @@ COLUMNS = ['gene', 'rank', 'specific', 'forward', 'reverse', 'product_bp', 'exon
            'offtarget_genome', 'offtarget_genome_gene', 'offtarget_genome_3p_mismatches',
            'settings', 'primer3_penalty', 'amplicon_location', 'amplicon']
 
+# First cell of a header line in the table for --check.
+HEADER = {'gene', 'genes', 'gen', 'gene symbol', 'gene name', 'gene id', 'symbol', 'name', 'target', 'target gene'}
+
 
 def log(*a):
     print(*a, file=sys.stderr, flush=True)
@@ -71,12 +74,20 @@ def read_lines(path):
 
 def read_pairs(path):
     """(gene, forward, reverse) from a table with or without a header line."""
-    rows = [[x.strip(' "') for x in re.split('[\t,;]', line)] + ['', ''] for line in read_lines(path)]
-    clean = lambda s: re.sub(r'\s', '', s).strip("53'\u2019\u2032\u00b4`-\u2013").upper()
+    lines = read_lines(path)
+    first = re.sub('"[^"]*"', '', lines[0]) if lines else ''
+    sep = next((x for x in '\t;' if x in first), ',')
+    try:
+        rows = list(csv.reader((x + '\n' for x in lines), delimiter=sep, skipinitialspace=True, strict=True))
+    except csv.Error as e:  # such as a quote that is never closed, which would swallow the lines after it
+        sys.exit(f'cannot read {path}: {e}')
+    rows = [r for r in ([' '.join(x.split()) for x in r] for r in rows) if any(r)]  # split() includes non-breaking spaces
+    clean = lambda s: re.sub(r'\s', '', s).strip("53'\"\u2019\u2032\u00b4`-\u2013").upper()
     head, cols = [x.lower() for x in rows[0]] if rows else [], (0, 1, 2)
     if {'gene', 'forward', 'reverse'} <= set(head):  # in any order, such as the output of this script
         cols, rows = [head.index(k) for k in ('gene', 'forward', 'reverse')], rows[1:]
-    elif rows and not any(re.fullmatch('[ACGTURYSWKMBDHVN]*', clean(x)) for x in rows[0][1:3]):
+    elif head and re.sub('[_-]', ' ', head[0]) in HEADER and \
+            not any(re.fullmatch(f'[ACGTURYSWKMBDHVN]{{{MIN_LEN},}}', clean(x)) for x in head[1:3]):  # else a gene with that name
         rows = rows[1:]
     rows = [[r[c] if c < len(r) else '' for c in cols] for r in rows]
     return [(g, clean(f), clean(r)) for g, f, r in rows]
@@ -670,6 +681,7 @@ def main():
     names = names or [g for g, *_ in given]
     if not names:
         ap.error('no genes given')
+    os.makedirs(os.path.dirname(a.out) or '.', exist_ok=True)
     os.makedirs(a.data, exist_ok=True)
     os.makedirs(a.work, exist_ok=True)
     work = tempfile.TemporaryDirectory(dir=a.work)  # one per run, removed at exit
