@@ -19,9 +19,6 @@ MAX_TX_PRODUCT = 1000  # longest off-target product considered on cDNA
 MAX_GEN_PRODUCT = 5000 # longest off-target product considered on genomic DNA
 MIN_TX_MM = 8          # total mismatches (both primers) needed on other transcripts
 MIN_GEN_MM = 5         # the same for genomic DNA
-# Primary assembly in a FASTA header: chromosomes and unplaced scaffolds (GL000009.2), not alt and fix
-# contigs (HSCHR17_1_CTG5, HG2290_PATCH, in older releases CHR_HSCHR17_1_CTG5).
-PRIMARY = re.compile(r':GRCh38:(\d+|X|Y|MT|[A-Z]{2}\d+\.\d+):')
 
 SETTINGS = dict(
     PRIMER_OPT_SIZE=20, PRIMER_MIN_SIZE=18, PRIMER_MAX_SIZE=24,
@@ -255,12 +252,11 @@ def twobit_chunks(path):
 
 
 def transcript_names(paths):
-    """Gene ID and symbol of every transcript, without those on alt and fix contigs."""
     names = {}
     for p in paths:
         with gzip.open(p, 'rt') as f:
             for line in f:
-                if line[0] == '>' and PRIMARY.search(line):
+                if line[0] == '>':
                     sym = re.search(r'gene_symbol:(\S+)', line)
                     gid = re.search(r' gene:([^\s.]+)', line).group(1)
                     names[line[1:].split()[0]] = (gid, sym.group(1) if sym else gid)
@@ -298,7 +294,8 @@ def check_transcripts(pairs, genes, paths, work):
     """Worst (fewest-mismatch) product on a transcript of another gene."""
     hits = scan(fasta_chunks(paths), {p[k] for p in pairs for k in ('forward', 'reverse')}, work, 'transcriptome')
     names = transcript_names(paths)
-    other = lambda p, t: t in names and names[t][0] != genes[p['gene']]['id']
+    # A gene's copy on an alt or fix contig has its own Ensembl ID but the same symbol.
+    other = lambda p, t: names[t][0] != genes[p['gene']]['id'] and names[t][1] != p['gene']
     # A relative can fit one primer almost perfectly while the other site exceeds MAX_MM,
     # so for sites with 0-2 mismatches the best partner site is looked up directly.
     good = {q: [(t, st, s - 1, mm) for t, h in hits[q].items() for st in '+-' for s, mm in h[st] if mm <= 2]
